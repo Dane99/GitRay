@@ -1,315 +1,154 @@
 /**
- * The hover card.
- *
- * This is where the ambient signal becomes a full explanation: who, which pull request,
- * what they actually wrote, and — when it matters — how it relates to your own edit. The
- * diff preview is the part that saves a round trip to the browser, so it comes before
- * the links rather than after.
- *
- * Mainline drift gets the same card with a different frame. The question it has to answer
- * is not "who is working here" but "what already landed, and what will my next rebase do
- * about it" — so it leads with the commits rather than with a person, and its verdict
- * speaks in the future tense of the rebase rather than of a merge that may never happen.
+ * The card shown when you hover over somebody's work: who, what they wrote, and what it
+ * means for you. Built when it is asked for, so marks cost nothing until you look at one.
  */
 
 import * as vscode from 'vscode';
-import type { ChangeRegion, MainlineCommit, PullRequest, ResolvedRegion } from '../core/types.js';
+import type { Commit, Region } from '../core/types.js';
+import type { Session } from '../session.js';
+import type { Workspace } from '../workspace.js';
 
-/** Commands the card is allowed to invoke, so the markdown need not be blanket-trusted. */
-const ENABLED_COMMANDS = [
-  'gitray.openPullRequest',
-  'gitray.diffWithPullRequest',
-  'gitray.diffPullRequestChange',
-  'gitray.checkoutPullRequest',
-  'gitray.mutePullRequest',
-  'gitray.diffWithMainline',
-  'gitray.diffMainlineChange'
-];
+const MAX_CARDS = 5;
+const MAX_DIFF_LINES = 14;
+const MAX_COMMITS = 5;
 
-const MAX_PREVIEW_LINES = 14;
-const MAX_LISTED_COMMITS = 5;
-
-/**
- * @param root The repository this file belongs to.
- *
- * Every link below carries it. A card is markdown, so its command arguments are frozen at
- * paint time and cannot consult anything later — and the fallback they would otherwise land
- * on is the *focused* editor's repository, which is the wrong one whenever the card is over
- * a split you are not focused in. That is not a corner case: two repositories side by side
- * is the shape multi-root workspaces are opened in, and the failure is silent, diffing the
- * wrong repository's copy of the path or muting into the wrong folder's settings.
- */
-export function buildHover(
-  regions: readonly ResolvedRegion[],
-  pullRequests: ReadonlyMap<number, PullRequest>,
-  relativePath: string,
-  root: string
-): vscode.MarkdownString {
-  const md = new vscode.MarkdownString(undefined, true);
-  md.isTrusted = { enabledCommands: ENABLED_COMMANDS };
-  md.supportHtml = false;
-
-  regions.forEach((region, index) => {
-    if (index > 0) md.appendMarkdown('\n\n---\n\n');
-    if (region.origin.kind === 'mainline') {
-      appendMainlineRegion(md, region, relativePath, root);
-    } else {
-      appendPullRequestRegion(
-        md,
-        region,
-        pullRequests.get(region.origin.prNumber),
-        relativePath,
-        root
-      );
+export function registerHover(workspace: Workspace): vscode.Disposable {
+  return vscode.languages.registerHoverProvider(
+    { scheme: 'file' },
+    {
+      provideHover(document, { line }) {
+        const at = workspace.locate(document.uri);
+        if (!at) return undefined;
+        const last = document.lineCount - 1;
+        const here = at.session.regions(at.file).filter((region) => {
+          const start = Math.min(region.line, last);
+          return line >= start && line < Math.max(start + 1, region.end);
+        });
+        if (here.length === 0) return undefined;
+        return new vscode.Hover(here.slice(0, MAX_CARDS).map((region) => card(at.session, region)));
+      }
     }
-  });
-
-  return md;
+  );
 }
 
-/**
- * Compact "who, and from where" for the surfaces with one line to spend.
- *
- * Mainline drift says `merged` rather than naming a branch: the branch is the same one
- * every time, so repeating it costs characters and tells the reader nothing.
- */
-export function regionLabel(region: ChangeRegion): string {
-  if (region.origin.kind === 'pullRequest') {
-    return `${region.author} #${region.origin.prNumber}`;
+/** Who, and from where, for places with one line to spend. */
+export function label({ source, commits = [] }: Region): string {
+  if (source.pr) return `${source.pr.author} #${source.pr.number}`;
+  const authors = new Set(commits.map((commit) => commit.author));
+  const who = authors.size === 1 ? commits[0].author : authors.size === 0 ? 'Someone' : `${authors.size} people`;
+  // With several commits there is no saying which of them wrote this line.
+  const number = commits.length === 1 ? commits[0].prNumber : undefined;
+  return `${who}${number ? ` #${number}` : ''} · merged`;
+}
+
+/** What it is about, in the words of whoever wrote it. */
+export function headline({ source, commits }: Region): string {
+  return source.pr?.title ?? commits?.[0]?.subject ?? 'landed on the mainline';
+}
+
+/** The arguments a link or a row hands to a command. */
+export interface Target {
+  root: string;
+  /** Undefined means the mainline. */
+  pr?: number;
+  /** The file's path where the two sides parted ways. */
+  from?: string;
+}
+
+function card(session: Session, region: Region): vscode.MarkdownString {
+  const { source, change, commits = [] } = region;
+  const { pr } = source;
+  const card = new vscode.MarkdownString(undefined, true);
+  card.isTrusted = {
+    enabledCommands: ['gitray.openPullRequest', 'gitray.compare', 'gitray.showChange']
+  };
+  const link = (text: string, command: string, tooltip: string, target: Target): string =>
+    `[${text}](command:gitray.${command}?${encodeURIComponent(JSON.stringify([target]))} "${tooltip}")`;
+  const target: Target = { root: session.id, pr: pr?.number, from: change.from };
+
+  if (pr) {
+    const facts = [
+      `$(account) ${escapeMarkdown(pr.author)}`,
+      `$(git-branch) \`${codeSpan(pr.headRefName)}\``,
+      `$(clock) ${relativeTime(pr.updatedAt)}`,
+      ...(pr.isDraft ? ['$(git-pull-request-draft) draft'] : [])
+    ];
+    card.appendMarkdown(`**#${pr.number} · ${escapeMarkdown(pr.title)}**\n\n${facts.join(' &nbsp;·&nbsp; ')}\n\n`);
+  } else {
+    const branch = codeSpan(session.mainline?.branch ?? 'main');
+    card.appendMarkdown(`**\`${branch}\` has moved under you**\n\n`);
   }
 
-  const merged = soleCommit(region.origin.commits);
-  return merged?.prNumber
-    ? `${region.author} #${merged.prNumber} · merged`
-    : `${region.author} · merged`;
+  card.appendMarkdown(`${verdict(region)}\n\n`);
+  card.appendCodeblock(diffOf(region), 'diff');
+  card.appendMarkdown(`\n${commits.length > 0 ? `${commitList(commits, MAX_COMMITS)}\n\n` : ''}`);
+
+  // Only when the merge left its number behind. A guess would open somebody else's discussion.
+  const number = pr?.number ?? (commits.length === 1 ? commits[0].prNumber : undefined);
+  const open =
+    number === undefined
+      ? []
+      : [link(pr ? 'Open PR' : `Open #${number}`, 'openPullRequest', 'Open this file’s changes on GitHub', { ...target, pr: number })];
+  card.appendMarkdown(
+    [
+      ...open,
+      link('Compare', 'compare', 'Your version next to theirs', target),
+      link(pr ? 'Their change' : 'What landed', 'showChange', 'Only what they changed, without your edits', target)
+    ].join(' &nbsp;·&nbsp; ')
+  );
+  return card;
 }
 
-/** The one-line description a compact surface shows next to the label. */
-export function regionHeadline(region: ChangeRegion, pr: PullRequest | undefined): string {
-  if (region.origin.kind === 'pullRequest') return pr?.title ?? `#${region.origin.prNumber}`;
-  return region.origin.commits[0]?.subject ?? 'landed on the mainline';
-}
-
-// --- Pull requests ---------------------------------------------------------------------
-
-function appendPullRequestRegion(
-  md: vscode.MarkdownString,
-  region: ResolvedRegion,
-  pr: PullRequest | undefined,
-  relativePath: string,
-  root: string
-): void {
-  const prNumber = region.origin.kind === 'pullRequest' ? region.origin.prNumber : 0;
-  const title = pr?.title ?? 'Pull request';
-  md.appendMarkdown(`**#${prNumber} · ${escapeMarkdown(title)}**\n\n`);
-
-  const meta: string[] = [`$(account) ${escapeMarkdown(region.author)}`];
-  if (pr?.headRefName) meta.push(`$(git-branch) \`${pr.headRefName}\``);
-  if (pr?.updatedAt) meta.push(`$(clock) ${relativeTime(pr.updatedAt)}`);
-  if (pr?.isDraft) meta.push('$(git-pull-request-draft) draft');
-  md.appendMarkdown(`${meta.join(' &nbsp;·&nbsp; ')}\n\n`);
-
-  md.appendMarkdown(`${verdict(region, 'merge')}\n\n`);
-  appendPreview(md, region);
-
-  const args = (extra: object = {}) =>
-    encodeURIComponent(JSON.stringify([{ root, prNumber, path: relativePath, ...extra }]));
-
-  const links = [
-    // Both of these carry the path, which is what makes them land on this file's diff
-    // rather than at the top of the pull request. See githubUrls.ts.
-    `[Open PR](command:gitray.openPullRequest?${args()} "Open #${prNumber} on GitHub, at this file's changes")`,
-    `[Compare](command:gitray.diffWithPullRequest?${args()} "Diff their version of this file against yours")`,
-    // The pair is deliberate: Compare puts your working copy on the left and so answers
-    // "does this land on my edit", while this one puts the merge base there and answers
-    // "what did they write". One diff cannot do both.
-    `[Their change](command:gitray.diffPullRequestChange?${args()} "Diff just what they changed, without your own edits in the way")`,
-    `[Check out](command:gitray.checkoutPullRequest?${args()} "Check out this branch locally")`,
-    `[Mute](command:gitray.mutePullRequest?${args()} "Stop showing this pull request")`
-  ];
-  md.appendMarkdown(links.join(' &nbsp;·&nbsp; '));
-}
-
-// --- Mainline drift --------------------------------------------------------------------
-
-function appendMainlineRegion(
-  md: vscode.MarkdownString,
-  region: ResolvedRegion,
-  relativePath: string,
-  root: string
-): void {
-  if (region.origin.kind !== 'mainline') return;
-  const { branch, commits } = region.origin;
-
-  md.appendMarkdown(`**\`${codeSpan(branch)}\` has moved under you**\n\n`);
-
-  const meta: string[] = [
-    `$(git-merge) ${commits.length || 'some'} ${commits.length === 1 ? 'commit' : 'commits'} landed here`
-  ];
-  if (commits[0]?.date) meta.push(`$(clock) ${relativeTime(commits[0].date)}`);
-  md.appendMarkdown(`${meta.join(' &nbsp;·&nbsp; ')}\n\n`);
-
-  md.appendMarkdown(`${verdict(region, 'rebase')}\n\n`);
-  appendPreview(md, region);
-  appendCommits(md, commits);
-
-  const args = encodeURIComponent(JSON.stringify([{ root, path: relativePath }]));
-  const links = [
-    `[Compare](command:gitray.diffWithMainline?${args} "Diff the mainline's version of this file against yours")`,
-    `[What landed](command:gitray.diffMainlineChange?${args} "Diff just what landed on the mainline, without your own edits in the way")`
-  ];
-
-  // Only offer the pull request link when the merge actually left a number behind; a
-  // fabricated one would open somebody else's discussion.
-  const merged = soleCommit(commits);
-  if (merged?.prNumber) {
-    const prArgs = encodeURIComponent(
-      JSON.stringify([{ root, prNumber: merged.prNumber, path: relativePath }])
-    );
-    links.unshift(
-      `[Open #${merged.prNumber}](command:gitray.openPullRequest?${prArgs} "Open the pull request this came from, at this file's changes")`
-    );
+/** What it means for you. A pull request may still move; what has landed is waiting. */
+function verdict({ source, severity, distance, hunk }: Region): string {
+  if (severity === 'collision') {
+    const when = source.pr ? 'Merging will need a decision.' : 'Your next rebase will stop here.';
+    return `$(warning) **This overlaps your own edit.** ${when}`;
   }
-
-  md.appendMarkdown(links.join(' &nbsp;·&nbsp; '));
-}
-
-/** The commits behind this drift, newest first. */
-function appendCommits(md: vscode.MarkdownString, commits: readonly MainlineCommit[]): void {
-  if (commits.length === 0) return;
-
-  for (const commit of commits.slice(0, MAX_LISTED_COMMITS)) {
-    const when = commit.date ? ` · ${relativeTime(commit.date)}` : '';
-    md.appendMarkdown(
-      `- \`${commit.sha}\` ${escapeMarkdown(commit.subject)} — ${escapeMarkdown(commit.author)}${when}\n`
-    );
+  if (severity === 'near') {
+    return `$(info) ${distance} ${distance === 1 ? 'line' : 'lines'} from your nearest edit.`;
   }
-
-  const rest = commits.length - MAX_LISTED_COMMITS;
-  if (rest > 0) md.appendMarkdown(`- … ${rest} more\n`);
-  md.appendMarkdown('\n');
+  const [verb, count] =
+    hunk.start === hunk.end
+      ? ['Adds', hunk.to - hunk.at]
+      : [hunk.at === hunk.to ? 'Removes' : 'Changes', hunk.end - hunk.start];
+  return `${verb} ${count} ${count === 1 ? 'line' : 'lines'}. No conflict with your work.`;
 }
 
-// --- Shared --------------------------------------------------------------------------
-
-/**
- * One line saying what this means for you.
- *
- * The tense is the difference that matters. A pull request *would* conflict if it merges,
- * and it may yet move. Something already on the mainline *will* meet you at your next
- * rebase, whatever anyone does from here.
- */
-function verdict(region: ResolvedRegion, resolution: 'merge' | 'rebase'): string {
-  const settle =
-    resolution === 'merge' ? 'Merging will need a decision.' : 'Your next rebase will stop here.';
-
-  switch (region.severity) {
-    case 'collision': {
-      const where = region.overlapsWith ? ` at ${describeRange(region.overlapsWith)}` : '';
-      return `$(warning) **This overlaps your own edit${where}.** ${settle}`;
-    }
-    case 'nearMiss': {
-      const lines = region.distance === 1 ? 'line' : 'lines';
-      return `$(info) ${region.distance} ${lines} from your nearest edit.`;
-    }
-    default:
-      return `$(circle-small-filled) ${describeKind(region)} — no conflict with your work.`;
-  }
+function diffOf({ hunk }: Region): string {
+  const lines = [...hunk.removed.map((line) => `-${line}`), ...hunk.added.map((line) => `+${line}`)];
+  if (lines.length <= MAX_DIFF_LINES) return lines.join('\n');
+  // The beginning and the end say the most.
+  const kept = [lines.slice(0, MAX_DIFF_LINES - 4), lines.slice(-3)];
+  return [...kept[0], `  … ${lines.length - MAX_DIFF_LINES + 1} more lines …`, ...kept[1]].join('\n');
 }
 
-function describeKind(region: ResolvedRegion): string {
-  const added = region.added.length;
-  const removed = region.removed.length;
-  switch (region.kind) {
-    case 'add':
-      return `Added ${added} ${added === 1 ? 'line' : 'lines'}`;
-    case 'delete':
-      return `Removed ${removed} ${removed === 1 ? 'line' : 'lines'}`;
-    default:
-      return `Changed ${removed} ${removed === 1 ? 'line' : 'lines'}`;
-  }
+export function commitList(commits: readonly Commit[], limit: number): string {
+  const rows = commits.slice(0, limit).map(
+    ({ sha, subject, author, date }) =>
+      `- \`${sha}\` ${escapeMarkdown(subject)} — ${escapeMarkdown(author)}, ${relativeTime(date)}`
+  );
+  if (commits.length > limit) rows.push(`- … ${commits.length - limit} more`);
+  return rows.join('\n');
 }
 
-/**
- * Show the change as a diff.
- *
- * Fenced as `diff` rather than the file's own language so the +/- markers get colored,
- * which is what makes a small change readable at a glance. Long hunks are trimmed from
- * the middle: the start and end carry the meaning, the bulk rarely does.
- */
-function appendPreview(md: vscode.MarkdownString, region: ResolvedRegion): void {
-  const lines = [
-    ...region.removed.map((line) => `-${line}`),
-    ...region.added.map((line) => `+${line}`)
-  ];
-
-  if (lines.length === 0) return;
-
-  const shown =
-    lines.length <= MAX_PREVIEW_LINES
-      ? lines
-      : [
-          ...lines.slice(0, MAX_PREVIEW_LINES - 4),
-          `  … ${lines.length - MAX_PREVIEW_LINES + 4} more lines …`,
-          ...lines.slice(-3)
-        ];
-
-  md.appendCodeblock(shown.join('\n'), 'diff');
-  md.appendMarkdown('\n');
+export function relativeTime(when: string | number): string {
+  const minutes = Math.max(0, Date.now() - new Date(when).getTime()) / 60_000;
+  if (Number.isNaN(minutes)) return 'recently';
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${Math.floor(minutes)}m ago`;
+  const days = minutes / (60 * 24);
+  if (days < 1) return `${Math.floor(minutes / 60)}h ago`;
+  if (days < 7) return `${Math.floor(days)}d ago`;
+  return days < 30 ? `${Math.floor(days / 7)}w ago` : `${Math.floor(days / 30)}mo ago`;
 }
 
-/**
- * The single commit responsible for a change, when there is one.
- *
- * With several commits in the range there is no honest way to say which one produced a
- * given line without a blame pass, so callers that need attribution get nothing rather
- * than a guess.
- */
-function soleCommit(commits: readonly MainlineCommit[]): MainlineCommit | undefined {
-  return commits.length === 1 ? commits[0] : undefined;
-}
-
-function describeRange(range: { start: number; end: number }): string {
-  if (range.start === range.end) return `line ${range.start + 1}`;
-  if (range.end - range.start === 1) return `line ${range.start + 1}`;
-  return `lines ${range.start + 1}–${range.end}`;
-}
-
-export function relativeTime(iso: string): string {
-  const then = Date.parse(iso);
-  if (Number.isNaN(then)) return 'recently';
-
-  const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
-  if (seconds < 60) return 'just now';
-
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-
-  const days = Math.round(hours / 24);
-  if (days < 7) return `${days}d ago`;
-
-  const weeks = Math.round(days / 7);
-  if (weeks < 5) return `${weeks}w ago`;
-
-  return `${Math.round(days / 30)}mo ago`;
-}
-
-/** Escape the markdown that shows up in real pull request titles and commit subjects. */
+/** For text other people wrote: titles, names, commit subjects. */
 export function escapeMarkdown(text: string): string {
-  return text.replace(/[\\`*_{}[\]()#+\-.!|]/g, '\\$&');
+  return text.replace(/[\\`*_{}[\]()#+\-.!|<>~$]/g, '\\$&');
 }
 
-/**
- * Make text safe to put *inside* a code span, which is a different job from escaping it.
- *
- * Markdown does not process backslash escapes inside backticks, so running a branch name
- * through `escapeMarkdown` there renders the backslashes literally — `feat/my-thing` comes
- * out as `feat\-thing`. A backtick is the only character that can break out of the span,
- * so dropping it is both necessary and sufficient.
- */
+/** For text inside backticks, where a backslash escapes nothing and only a backtick can end it. */
 export function codeSpan(text: string): string {
   return text.replace(/`/g, '');
 }

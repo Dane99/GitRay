@@ -1,170 +1,205 @@
 /**
- * The one place that decides how GitRay talks to GitHub.
+ * What GitRay asks GitHub: which pull requests are open, and where the mainline is.
  *
- * There is a single transport: the GitHub session the editor already holds. Nothing has to
- * be installed, nothing has to be logged in to separately, and no credential is GitRay's to
- * keep — the editor hands over a token per request and GitRay drops it again.
- *
- * What the editor's session does not hand over is *which* repository to ask about, so that
- * is derived from a remote URL. Which remote is not this module's decision either; see
- * remoteSelection.ts. The same selector feeds the ref fetch, so the repository whose pull
- * requests are listed and the remote their heads come from cannot drift apart.
- *
- * Hosts are the one place this stays honest rather than optimistic. The editor speaks for
- * github.com out of the box and for one Enterprise server once `github-enterprise.uri` names
- * it; anything else is reported as such instead of being offered a sign-in that could not
- * work.
+ * One request per refresh, made with the session the editor already holds. The token is
+ * borrowed for the length of that request and never stored, and nothing about your code is
+ * in it. Which files a pull request touches is left out on purpose: git answers that from
+ * the fetched branch, completely, and asking GitHub made the request several times slower.
  */
 
-import { log } from '../core/log.js';
+import { createHash } from 'node:crypto';
+import * as vscode from 'vscode';
 import type { PullRequest } from '../core/types.js';
-import type { Git } from './git.js';
-import { GitHubApi, GitHubApiError, type TokenSource } from './githubApi.js';
-import type { RemoteRepository } from './remote.js';
-import { describeUnusableRemote, RemoteSelector } from './remoteSelection.js';
+import { GITHUB_HOST, hostOf, type RemoteRepository } from './remote.js';
 
-export type GitHubState =
-  | { kind: 'ok'; login: string; nameWithOwner: string }
-  /** No usable credentials. `canSignIn` is whether the editor's sign-in would help. */
-  | { kind: 'signed-out'; message: string; canSignIn: boolean }
-  | { kind: 'offline'; message: string }
-  | { kind: 'no-repo'; message: string };
+export interface Listing {
+  /** Every open pull request, drafts included, most recently updated first. */
+  pullRequests: PullRequest[];
+  /** The mainline as GitHub has it. Undefined when the branch asked for does not exist. */
+  mainline?: { branch: string; tip: string };
+  /** Who you are to GitHub. */
+  viewer?: string;
+}
 
-/** Every state except success, which is the only one the UI has to explain. */
-export type GitHubFailure = Exclude<GitHubState, { kind: 'ok' }>;
-
-export class GitHub {
-  private api: GitHubApi | undefined;
-  private remote: RemoteRepository | undefined;
-  /** Which remote `remote` was read from, so a re-selection is noticed. */
-  private remoteName: string | undefined;
-  private remoteRead = false;
-
+export class GitHubError extends Error {
   constructor(
-    git: Git,
-    private readonly tokens: TokenSource,
-    /**
-     * Shared with the sync engine when there is one. The default exists for tests and for
-     * anyone constructing a GitHub on its own; it resolves the same way, just privately.
-     */
-    private readonly remotes: RemoteSelector = new RemoteSelector(git, () => '')
-  ) {}
-
-  /** Work out whether we can talk to GitHub at all, and as whom. */
-  async probe(): Promise<GitHubState> {
-    // Asked first so that "the remote you named does not exist" reaches the user as itself.
-    // Sync degrades here and never reaches the ref fetch that would otherwise have said it —
-    // and a typo that reports as "no GitHub repository" sends whoever wrote the setting
-    // looking in the wrong place entirely.
-    const choice = await this.remotes.choose();
-    if (choice.kind !== 'ok') {
-      return { kind: 'no-repo', message: describeUnusableRemote(choice) };
-    }
-
-    const remote = await this.resolveRemote();
-    if (!remote) {
-      return {
-        kind: 'no-repo',
-        message: `The \`${choice.name}\` remote does not point at a GitHub repository.`
-      };
-    }
-
-    if (!this.tokens.supports(remote.host)) {
-      return {
-        kind: 'signed-out',
-        canSignIn: false,
-        message:
-          `GitRay signs in through your editor, which has no account for ${remote.host}. ` +
-          `Set \`github-enterprise.uri\` to \`https://${remote.host}\` and sign in to GitHub Enterprise.`
-      };
-    }
-
-    const api = this.apiFor(remote);
-    try {
-      const { login, nameWithOwner } = await api.probe();
-      this.api = api;
-      return { kind: 'ok', login, nameWithOwner };
-    } catch (error) {
-      return toState(error);
-    }
-  }
-
-  async listPullRequests(limit: number, includeDrafts: boolean): Promise<PullRequest[]> {
-    if (!this.api) {
-      throw new GitHubApiError('signed-out', 'Sign in to GitHub to see open pull requests.');
-    }
-    return this.api.listPullRequests(limit, includeDrafts);
-  }
-
-  /** Which host this repository's pull requests live on, for the sign-in command. */
-  async host(): Promise<string | undefined> {
-    return (await this.resolveRemote())?.host;
-  }
-
-  /**
-   * Where a pull request lives on the web, without asking anyone.
-   *
-   * The stored record carries a url for every pull request GitRay has seen, so this is only
-   * for the ones it has not — a number typed into the palette, or one that closed while the
-   * sidebar was open. Deriving it from the remote beats a request for a redirect.
-   */
-  async pullRequestUrl(prNumber: number): Promise<string | undefined> {
-    const remote = await this.resolveRemote();
-    if (!remote) return undefined;
-    return `https://${remote.host}/${remote.nameWithOwner}/pull/${prNumber}`;
-  }
-
-  private apiFor(remote: RemoteRepository): GitHubApi {
-    // One client per remote, so the token source is consulted per request rather than per
-    // repository — a session that expires mid-session is then noticed on the next poll.
-    return new GitHubApi(remote, this.tokens);
-  }
-
-  /**
-   * The repository the selected remote points at.
-   *
-   * Keyed on the selected remote rather than read once and kept forever. `gitray.remote` is
-   * a live setting: repoint it mid-session and the sync engine starts fetching refs from
-   * somewhere new, so a repository cached from the old one would leave this client listing
-   * pull requests from a repository the refs no longer come from. The engine re-probes on
-   * the same signal, which is what rebuilds the API client underneath.
-   */
-  private async resolveRemote(): Promise<RemoteRepository | undefined> {
-    const name = await this.remotes.name();
-    if (this.remoteRead && name === this.remoteName) return this.remote;
-    this.remoteRead = true;
-    this.remoteName = name;
-
-    this.remote = await this.remotes.repository();
-    if (this.remote) {
-      log.debug(`remote resolves to ${this.remote.nameWithOwner} on ${this.remote.host}`);
-    } else {
-      log.debug('no remote here looks like a GitHub repository');
-    }
-    return this.remote;
+    /** `unreachable` may fix itself; the others need somebody to do something. */
+    readonly kind: 'signed-out' | 'refused' | 'unreachable',
+    message: string
+  ) {
+    super(message);
   }
 }
 
+const TIMEOUT_MS = 30_000;
+
 /**
- * Turn an API failure into the state the UI reasons about.
- *
- * Exported because a session can expire between one poll and the next: the sync engine
- * translates a mid-flight failure the same way it translates a failed probe, so the
- * sidebar offers the sign-in row rather than an exception.
+ * GitHub has no narrower permission that covers a private repository's pull requests.
  */
-export function toState(error: unknown): GitHubFailure {
-  if (error instanceof GitHubApiError) {
-    switch (error.kind) {
-      case 'signed-out':
-        // The message is already written for the user: the API layer knows whether this is
-        // a first run with no session or a token that stopped working, and those read
-        // differently to someone who thought they were signed in.
-        return { kind: 'signed-out', canSignIn: true, message: error.message };
-      case 'no-repo':
-        return { kind: 'no-repo', message: error.message };
-      case 'offline':
-        return { kind: 'offline', message: error.message };
+const SCOPES = ['repo'];
+
+/** A token GitHub has turned down, so it is not sent again every minute. */
+let rejected: string | undefined;
+
+// --- Signing in --------------------------------------------------------------------------
+
+/** The editor's sign-in for a host. Enterprise servers need `github-enterprise.uri` set. */
+function providerFor(host: string): string | undefined {
+  if (host === GITHUB_HOST) return 'github';
+  const server = vscode.workspace.getConfiguration('github-enterprise').get<string>('uri');
+  return server && hostOf(server) === host ? 'github-enterprise' : undefined;
+}
+
+/** Only ever looks for a session that already exists: a timer must not open a dialog. */
+async function tokenFor(host: string): Promise<string> {
+  const provider = providerFor(host);
+  if (!provider) {
+    throw new GitHubError(
+      'refused',
+      `Your editor has no account for ${host}. Set \`github-enterprise.uri\` to \`https://${host}\` and sign in to GitHub Enterprise.`
+    );
+  }
+  const session = await vscode.authentication.getSession(provider, SCOPES, { silent: true });
+  if (!session) throw new GitHubError('signed-out', 'Sign in to GitHub to see open pull requests.');
+  if (session.accessToken === rejected) throw rejectedSession();
+  return session.accessToken;
+}
+
+const rejectedSession = (): GitHubError =>
+  new GitHubError('signed-out', 'GitHub rejected your session. Sign in again to see open pull requests.');
+
+/** Ask the user to sign in. Only for a command they invoked. */
+export async function signIn(host: string): Promise<boolean> {
+  const provider = providerFor(host);
+  if (!provider) return false;
+  try {
+    // A session GitHub has turned down would only be handed straight back.
+    const how = rejected ? { forceNewSession: true } : { createIfNone: true };
+    await vscode.authentication.getSession(provider, SCOPES, how);
+    rejected = undefined;
+    return true;
+  } catch {
+    // Closing the dialog is an answer, not a failure.
+    return false;
+  }
+}
+
+// --- The request -------------------------------------------------------------------------
+
+/**
+ * `branch` names the mainline to ask about; empty means the default one. A hundred pull
+ * requests is one page, and ordering them on GitHub's side makes it the hundred that matter.
+ */
+const query = (branch: string): string => `
+query GitRay($owner: String!, $name: String!${branch ? ', $branch: String!' : ''}) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    mainline: ${branch ? 'ref(qualifiedName: $branch)' : 'defaultBranchRef'} { name target { oid } }
+    pullRequests(first: 100, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number title author { login } headRefName headRefOid baseRefName
+        isDraft isCrossRepository updatedAt url
+      }
     }
   }
-  return { kind: 'offline', message: error instanceof Error ? error.message : String(error) };
+}`;
+
+interface Answer {
+  data?: {
+    viewer?: Login;
+    repository?: {
+      mainline?: { name: string; target: { oid: string } } | null;
+      pullRequests: { nodes: ((Omit<PullRequest, 'author'> & { author: Login }) | null)[] };
+    } | null;
+  };
+  errors?: { type?: string; message?: string }[];
+}
+/** Null for an account that has been deleted. */
+type Login = { login: string } | null;
+
+export async function listPullRequests(repo: RemoteRepository, branch: string): Promise<Listing> {
+  const { host, owner, name } = repo;
+  const variables = { owner, name, ...(branch ? { branch: `refs/heads/${branch}` } : {}) };
+  const { data, errors } = await post(host, { query: query(branch), variables });
+
+  const repository = data?.repository;
+  if (!repository) {
+    // GitHub does not say whether a repository is missing or merely off limits.
+    if (errors?.[0]?.type === 'NOT_FOUND') {
+      throw new GitHubError(
+        'refused',
+        `${owner}/${name} is not visible to your GitHub account. If it is private, sign in with an account that can see it.`
+      );
+    }
+    const detail = errors?.[0]?.message ?? 'GitHub returned an empty response.';
+    throw new GitHubError(errors?.[0]?.type === 'FORBIDDEN' ? 'refused' : 'unreachable', detail);
+  }
+
+  const { mainline, pullRequests } = repository;
+  return {
+    pullRequests: pullRequests.nodes
+      .filter((node) => node !== null)
+      .map((node) => ({ ...node, author: node.author?.login ?? 'ghost' })),
+    mainline: mainline ? { branch: mainline.name, tip: mainline.target.oid } : undefined,
+    viewer: data?.viewer?.login
+  };
+}
+
+async function post(host: string, body: object): Promise<Answer> {
+  const token = await tokenFor(host);
+  const endpoint =
+    host === GITHUB_HOST ? 'https://api.github.com/graphql' : `https://${host}/api/graphql`;
+
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'user-agent': 'GitRay'
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    });
+  } catch (error) {
+    throw new GitHubError('unreachable', `GitHub is unreachable: ${reason(error)}`);
+  }
+
+  if (response.status === 401) {
+    rejected = token;
+    throw rejectedSession();
+  }
+  if (response.headers.get('x-ratelimit-remaining') === '0' && !response.ok) {
+    throw new GitHubError('unreachable', 'GitHub’s rate limit is used up. GitRay will pick up again once it resets.');
+  }
+  if (!response.ok) {
+    throw new GitHubError('unreachable', `GitHub answered with HTTP ${response.status}.`);
+  }
+  try {
+    return (await response.json()) as Answer;
+  } catch (error) {
+    throw new GitHubError('unreachable', `GitHub’s answer could not be read: ${reason(error)}`);
+  }
+}
+
+/** `fetch` reports every network failure as "fetch failed", with the useful part underneath. */
+function reason(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  if (error.name === 'TimeoutError') return 'the request timed out';
+  return error.cause instanceof Error && error.cause.message ? error.cause.message : error.message;
+}
+
+// --- Links -------------------------------------------------------------------------------
+
+export function pullRequestUrl({ host, owner, name }: RemoteRepository, number: number): string {
+  return `https://${host}/${owner}/${name}/pull/${number}`;
+}
+
+/**
+ * A pull request's changes, scrolled to one file. GitHub anchors each file by a hash of its
+ * path as the pull request spells it.
+ */
+export function pullRequestFileUrl(url: string, path: string): string {
+  return `${url}/files#diff-${createHash('sha256').update(path).digest('hex')}`;
 }

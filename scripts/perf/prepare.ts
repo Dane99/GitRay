@@ -13,7 +13,7 @@
  *
  * GitRay itself is then pointed at a remote that is the clone itself, so its fetches are
  * real `git fetch` processes that find everything already local. Nothing touches the
- * network after recording, unless `--live` asks for it.
+ * network after recording.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -91,13 +91,16 @@ export function ensureClone(testbed: Testbed, log: (line: string) => void): stri
   if (!remotes.includes(SOURCE_REMOTE)) {
     git(dir, ['remote', 'rename', 'origin', SOURCE_REMOTE]);
   }
-  if (!git(dir, ['remote']).split('\n').map((line) => line.trim()).includes('origin')) {
-    git(dir, ['remote', 'add', 'origin', dir]);
-  }
+  if (!remotes.includes('origin')) git(dir, ['remote', 'add', 'origin', dir]);
 
   // Owned by the harness, so it can be configured freely. Automatic gc would otherwise
   // repack in the background at an unpredictable moment and land in someone's numbers.
   for (const [key, value] of [
+    // To GitRay this is the repository on GitHub. Git is told that the way there leads right
+    // back here, so fetching is real and nothing is downloaded.
+    ['remote.origin.url', `git@github.com:${testbed.repo}.git`],
+    ['core.sshCommand', `f() { git-upload-pack '${dir.split('\\').join('/')}'; }; f`],
+    ['ssh.variant', 'simple'],
     ['user.email', 'perf@gitray.invalid'],
     ['user.name', 'GitRay Perf'],
     ['commit.gpgsign', 'false'],
@@ -141,18 +144,30 @@ export function payloadNodes(payload: unknown): PayloadNode[] {
   return (nodes ?? []).filter((node): node is PayloadNode => node !== null && typeof node === 'object');
 }
 
-/**
- * Record the open pull requests and bring every head into the clone.
- *
- * `listPullRequests` is the extension's own client, handed a `fetch` that keeps a copy of
- * the response — so what is replayed later is byte for byte what GitRay asked for.
- */
-export async function record(
-  testbed: Testbed,
-  dir: string,
-  listPullRequests: (fetchImpl: typeof fetch) => Promise<unknown>,
-  log: (line: string) => void
-): Promise<Recording> {
+/** What GitRay asks for, and the files each pull request touches, which is where to plant edits. */
+const QUERY = `
+query Recording($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number title author { login } headRefName headRefOid baseRefName isDraft isCrossRepository updatedAt url
+        files(first: 100) { nodes { path } }
+      }
+    }
+  }
+}`;
+
+function githubToken(): string {
+  if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
+  try {
+    return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
+  } catch {
+    throw new Error('recording needs a GitHub token: set GITHUB_TOKEN or sign in with `gh auth login`');
+  }
+}
+
+/** Record the open pull requests and bring every head into the clone. */
+export async function record(testbed: Testbed, dir: string, log: (line: string) => void): Promise<Recording> {
   log(`recording ${testbed.repo}: fetching the mainline`);
   // Detach first, so the default branch is free to be moved by the fetch below.
   git(dir, ['checkout', '-q', '--detach']);
@@ -160,14 +175,13 @@ export async function record(
   const tip = git(dir, ['rev-parse', `refs/heads/${testbed.branch}`]).trim();
 
   log('recording the open pull requests from GitHub');
-  let body = '';
-  const recordingFetch: typeof fetch = async (input, init) => {
-    const response = await fetch(input, init);
-    body = await response.text();
-    return new Response(body, { status: response.status, headers: response.headers });
-  };
-  await listPullRequests(recordingFetch);
-  const payload = JSON.parse(body) as unknown;
+  const [owner, name] = testbed.repo.split('/');
+  const response = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${githubToken()}`, 'user-agent': 'GitRay-perf' },
+    body: JSON.stringify({ query: QUERY, variables: { owner, name } })
+  });
+  const payload = (await response.json()) as unknown;
   const nodes = payloadNodes(payload);
   if (nodes.length === 0) throw new Error(`GitHub returned no open pull requests for ${testbed.repo}`);
 

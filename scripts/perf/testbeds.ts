@@ -20,8 +20,6 @@ export interface Testbed {
   behind: number;
   /** How many of the most contested files get edits planted in them. */
   editedFiles: number;
-  /** `gitray.maxPullRequests` for the run. */
-  maxPullRequests: number;
   /** `default` testbeds run unless one is named; `stress` ones only when asked for. */
   tier: 'default' | 'stress';
   /** Why this one is here. */
@@ -31,7 +29,6 @@ export interface Testbed {
 
 export type PhaseName =
   | 'startup'
-  | 'idle-poll'
   | 'refresh'
   | 'open-file'
   | 'typing'
@@ -67,14 +64,13 @@ export interface Budget {
  * time is spent waiting rather than blocking. None of them is allowed a long block.
  */
 export const DEFAULT_BUDGETS: Record<PhaseName, Partial<Budget>> = {
-  startup: { maxBlockMs: 150 },
-  'idle-poll': { maxBlockMs: 50, wallMs: 1500, gitSpawns: 10 },
-  refresh: { maxBlockMs: 100, wallMs: 10_000 },
-  'open-file': { maxBlockMs: 100, wallMs: 2_000 },
+  startup: { maxBlockMs: 100, wallMs: 15_000, gitSpawns: 80 },
+  refresh: { maxBlockMs: 50, wallMs: 2_000, gitSpawns: 8 },
+  'open-file': { maxBlockMs: 50, wallMs: 1_000 },
   typing: { maxBlockMs: 50, handlerP95Ms: 2, settleMs: 1_000 },
   cursor: { maxBlockMs: 50, handlerP95Ms: 2 },
-  save: { maxBlockMs: 100, wallMs: 10_000 },
-  commit: { maxBlockMs: 150, wallMs: 20_000 }
+  save: { maxBlockMs: 50, wallMs: 2_000 },
+  commit: { maxBlockMs: 50, wallMs: 3_000 }
 };
 
 export const TESTBEDS: readonly Testbed[] = [
@@ -84,7 +80,6 @@ export const TESTBEDS: readonly Testbed[] = [
     branch: 'main',
     behind: 40,
     editedFiles: 25,
-    maxPullRequests: 30,
     tier: 'default',
     stresses: 'a mid-sized JavaScript monorepo; the quickest full run'
   },
@@ -94,7 +89,6 @@ export const TESTBEDS: readonly Testbed[] = [
     branch: 'main',
     behind: 40,
     editedFiles: 40,
-    maxPullRequests: 100,
     tier: 'default',
     stresses: 'thousands of open pull requests over large, busy TypeScript files'
   },
@@ -104,7 +98,6 @@ export const TESTBEDS: readonly Testbed[] = [
     branch: 'master',
     behind: 40,
     editedFiles: 40,
-    maxPullRequests: 100,
     tier: 'default',
     stresses: 'a very large working tree, which every working-tree diff has to stat'
   },
@@ -114,7 +107,6 @@ export const TESTBEDS: readonly Testbed[] = [
     branch: 'main',
     behind: 40,
     editedFiles: 20,
-    maxPullRequests: 100,
     tier: 'stress',
     stresses: 'single files tens of thousands of lines long, such as checker.ts'
   }

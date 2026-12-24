@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.0
+
+GitRay had grown complicated. This version is built again around the one thing it is for,
+telling you about a merge conflict while you are still writing it, in about a third of the code.
+
+- **Collisions are what git says they are.** The old rule looked right and was not. On random
+  edits it missed about one real conflict in eight, because it compared diffs made differently
+  from the ones git's merge makes, and it reported a conflict wherever both sides had made the
+  *same* change. Your own pull request, squashed into `main` while you were still on its
+  branch, lit up from top to bottom. Both diffs now come from git, made the way its merge makes
+  them, and the tests hold the answers to thousands of real merges.
+- **Conflicts that used to go unmentioned:** in a pull request's files beyond the first
+  hundred, in a file that either side moved, in a file you deleted, in one you both added, and
+  in images.
+- **Your refs really are left alone.** Fetching the mainline also moved your `origin/main`,
+  which the README promised it would not, and overwrote `FETCH_HEAD`. It does neither now.
+- **Faster where you wait for it.** Asking GitHub takes about a quarter of the time. A window
+  opens with the marks it had when it closed. A slow connection no longer holds up what can be
+  worked out locally. Committing, and changes made outside the editor, are noticed right away
+  rather than at the next refresh.
+- **More pull requests.** The hundred most recently updated ones are watched, up from thirty.
+- **Stacked pull requests are reported once**, for the one that introduced the overlap.
+- A session that GitHub rejects can be replaced by signing in again. It used to hand the same
+  one back.
+
+Removed:
+
+- The Radar, the explorer badges, muting, checking out a pull request, and the offline fixture.
+- Eight settings: `includeOwnPullRequests`, `maxPullRequests`, `proximityLines`,
+  `fetchPullRequestRefs`, `mainline.trackDrift`, `mutedPullRequests`, `mutedAuthors`, and
+  `maxRegionsPerFile`. Pull requests you had muted show up again.
+
 ## 0.1.16
 
 - **Measured against real repositories, and fixed where it fell over.** A new benchmark,

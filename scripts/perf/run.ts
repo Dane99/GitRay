@@ -8,7 +8,6 @@
  *   npm run perf -- --compare <summary>   show the change against an earlier run
  *   npm run perf -- --profile             write a CPU profile per phase
  *   npm run perf -- --refresh             re-record the open pull requests
- *   npm run perf -- --live                real GitHub API and network, not the recording
  *   npm run perf -- --list                what the testbeds are
  *
  * Exits non-zero when any phase goes over budget or any stability check fails, so it can
@@ -23,7 +22,7 @@ import { join } from 'node:path';
 
 import type { BenchResult, PhaseResult } from './bench.js';
 import { cacheDir, PROJECT_ROOT } from './prepare.js';
-import { budgetFor, TESTBEDS, type Testbed } from './testbeds.js';
+import { TESTBEDS, type Testbed } from './testbeds.js';
 
 function option(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -65,39 +64,26 @@ function topCommands(phase: PhaseResult): string {
 }
 
 function printResult(result: BenchResult, baseline: BenchResult | undefined): void {
-  console.log('');
+  const { pullRequests, editedFiles, behind } = result.scenario;
   console.log(
-    `${result.repo} — ${result.scenario.pullRequests} pull requests, ${result.scenario.editedFiles} files edited, ` +
-      `${result.scenario.behind} behind · build ${result.build} (${result.buildCommit}) · ${result.mode} · ` +
-      `timer floor ${result.environment.timerFloorMs} ms`
+    `\n${result.repo} — ${pullRequests} pull requests, ${editedFiles} files edited, ${behind} behind · ` +
+      `${result.build} · timer floor ${result.environment.timerFloorMs} ms`
   );
   console.log(
-    `  ${'phase'.padEnd(10)} ${pad('wall ms', 9)} ${pad('max block', 10)} ${pad('blocked', 8)} ${pad('git', 5)} ` +
-      `${pad('analyses', 9)} ${pad('p95 input', 10)}  ${'busiest git'.padEnd(30)} verdict`
+    `  ${'phase'.padEnd(10)} ${pad('wall ms', 9)} ${pad('held ms', 9)} ${pad('git', 5)} ${pad('input p95', 10)} ${pad('settle ms', 10)}  ${'busiest git'.padEnd(34)} verdict`
   );
-
   for (const phase of result.phases) {
-    const before = baseline?.phases.find((candidate) => candidate.name === phase.name);
-    const change = (now: number, then: number | undefined) =>
-      then === undefined || then === 0 ? '' : ` (${now >= then ? '+' : ''}${Math.round(((now - then) / then) * 100)}%)`;
     const verdict = phase.violations.length > 0 ? `OVER: ${phase.violations.join('; ')}` : 'ok';
     console.log(
-      `  ${phase.name.padEnd(10)} ${pad(phase.wallMs, 9)} ${pad(phase.maxBlockMs, 10)} ${pad(phase.blockedMs, 8)} ` +
-        `${pad(phase.gitSpawns, 5)} ${pad(phase.analyses, 9)} ${pad(phase.handler?.p95Ms ?? '', 10)}  ` +
-        `${topCommands(phase).padEnd(30)} ${verdict}`
+      `  ${phase.name.padEnd(10)} ${pad(phase.wallMs, 9)} ${pad(phase.maxBlockMs, 9)} ${pad(phase.gitSpawns, 5)} ` +
+        `${pad(phase.handler?.p95Ms ?? '', 10)} ${pad(phase.settleMs ?? '', 10)}  ${topCommands(phase).padEnd(34)} ${verdict}`
     );
+    const before = baseline?.phases.find(({ name }) => name === phase.name);
     if (before) {
-      console.log(
-        `  ${''.padEnd(10)} ${'vs baseline:'.padStart(9)} wall${change(phase.wallMs, before.wallMs)} ` +
-          `block${change(phase.maxBlockMs, before.maxBlockMs)} git${change(phase.gitSpawns, before.gitSpawns)}`
-      );
+      console.log(`  ${'was'.padStart(10)} ${pad(before.wallMs, 9)} ${pad(before.maxBlockMs, 9)} ${pad(before.gitSpawns, 5)}`);
     }
   }
-
-  for (const check of result.checks) {
-    console.log(`  ${check.ok ? 'pass' : 'FAIL'}  ${check.name} — ${check.detail}`);
-  }
-  console.log(`  log: ${result.logPath}`);
+  for (const { ok, name, detail } of result.checks) console.log(`  ${ok ? 'pass' : 'FAIL'}  ${name} — ${detail}`);
 }
 
 // --- Main -----------------------------------------------------------------------------
@@ -119,7 +105,7 @@ function main(): number {
     : [];
   if (baselinePath && baseline.length === 0) console.warn(`no baseline results at ${baselinePath}`);
 
-  const passthrough = ['refresh', 'live', 'profile'].filter(flag).map((name) => `--${name}`);
+  const passthrough = ['refresh', 'profile'].filter(flag).map((name) => `--${name}`);
   const src = option('src');
   const results: BenchResult[] = [];
   let failed = false;
@@ -161,8 +147,6 @@ function main(): number {
   }
 
   console.log(`\nresults: ${summary}`);
-  const budgets = testbeds.map((testbed) => `${testbed.id}: max block ≤ ${budgetFor(testbed, 'typing').maxBlockMs} ms while typing`);
-  console.log(`budgets: ${budgets.join(', ')} (see scripts/perf/testbeds.ts)`);
   console.log(failed ? '\n✗ over budget or unstable' : '\n✓ within budget and stable');
   return failed ? 1 : 0;
 }
