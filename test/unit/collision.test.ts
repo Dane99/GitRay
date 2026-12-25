@@ -1,93 +1,65 @@
+/**
+ * The conflict rule on its own. Whether it is the right rule is for the agreement test to say.
+ */
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyProximity, gap, overlaps, maxSeverity } from '../../src/model/collision.js';
+import { compare, without } from '../../src/model/collision.js';
+import type { Hunk } from '../../src/core/types.js';
 
-test('overlap is detected symmetrically', () => {
-  assert.equal(overlaps({ start: 10, end: 20 }, { start: 15, end: 25 }), true);
-  assert.equal(overlaps({ start: 15, end: 25 }, { start: 10, end: 20 }), true);
-  assert.equal(overlaps({ start: 10, end: 20 }, { start: 20, end: 30 }), false);
+/** Replace lines `start` to `end` with these, `shift` lines further down in the new version. */
+const edit = (start: number, end: number, added: string[], shift = 0): Hunk => ({
+  start, end, at: start + shift, to: start + shift + added.length, removed: Array(end - start).fill('old'), added
+});
+const judge = (theirs: Hunk, yours: Hunk[], mine = yours) => {
+  const [placed] = compare([theirs], yours, mine);
+  return placed && `${placed.severity} ${placed.line}-${placed.end}`;
+};
+
+test('edits that overlap or touch collide, and close ones are near', () => {
+  const yours = [edit(10, 12, ['a', 'b'])];
+  assert.equal(judge(edit(11, 14, ['x', 'y', 'z']), yours), 'collision 11-14'.replace('11', '10'));
+  assert.equal(judge(edit(12, 13, ['x']), yours), 'collision 12-13', 'with nothing in between, git stops and asks');
+  assert.equal(judge(edit(8, 10, ['x', 'y']), yours), 'collision 8-10');
+  assert.equal(judge(edit(13, 14, ['x']), yours), 'near 13-14');
+  assert.equal(judge(edit(15, 16, ['x']), yours), 'near 15-16');
+  assert.equal(judge(edit(16, 17, ['x']), yours), 'ambient 16-17');
+  assert.equal(judge(edit(6, 7, ['x']), yours), 'near 6-7');
+  assert.equal(judge(edit(5, 6, ['x']), yours), 'ambient 5-6');
+  assert.equal(judge(edit(5, 6, ['x']), []), 'ambient 5-6');
 });
 
-test('gap counts the lines between two ranges', () => {
-  assert.equal(gap({ start: 0, end: 5 }, { start: 8, end: 10 }), 3);
-  assert.equal(gap({ start: 8, end: 10 }, { start: 0, end: 5 }), 3);
-  assert.equal(gap({ start: 0, end: 5 }, { start: 5, end: 9 }), 0);
-  assert.equal(gap({ start: 0, end: 10 }, { start: 3, end: 4 }), 0);
+test('the nearest of several edits decides', () => {
+  const yours = [edit(2, 3, ['a']), edit(20, 21, ['b']), edit(40, 41, ['c'])];
+  assert.equal(compare([edit(22, 23, ['x'])], yours, yours)[0].distance, 1);
+  assert.equal(compare([edit(37, 38, ['x'])], yours, yours)[0].distance, 2);
+  assert.equal(compare([edit(30, 31, ['x'])], yours, yours)[0].distance, 9);
 });
 
-test('overlapping edits are a collision', () => {
-  const result = classifyProximity({ start: 10, end: 20 }, [{ start: 15, end: 25 }], 3);
-  assert.equal(result.severity, 'collision');
-  assert.equal(result.distance, 0);
-  assert.deepEqual(result.nearest, { start: 15, end: 25 });
+test('two insertions at one place collide, and are drawn on the lines you inserted', () => {
+  assert.equal(judge(edit(5, 5, ['theirs']), [edit(5, 5, ['one', 'two'])]), 'collision 5-7');
 });
 
-test('exactly adjacent edits are a collision, not a near miss', () => {
-  // This is the case worth being strict about. git will not silently interleave two
-  // edits that meet at a seam — it stops and asks — so a zero-line gap must escalate.
-  const touching = classifyProximity({ start: 10, end: 20 }, [{ start: 20, end: 30 }], 3);
-  assert.equal(touching.severity, 'collision');
-  assert.equal(touching.distance, 0);
-
-  const touchingBefore = classifyProximity({ start: 20, end: 30 }, [{ start: 10, end: 20 }], 3);
-  assert.equal(touchingBefore.severity, 'collision');
+test('an insertion of theirs is a place between lines, wherever yours has moved it', () => {
+  assert.equal(judge(edit(9, 9, ['theirs']), [edit(1, 1, ['one', 'two'])]), 'ambient 11-11');
 });
 
-test('near misses are reported up to the proximity window and no further', () => {
-  const inside = classifyProximity({ start: 0, end: 5 }, [{ start: 8, end: 9 }], 3);
-  assert.equal(inside.severity, 'nearMiss');
-  assert.equal(inside.distance, 3);
-
-  const outside = classifyProximity({ start: 0, end: 5 }, [{ start: 9, end: 10 }], 3);
-  assert.equal(outside.severity, 'ambient');
-  assert.equal(outside.distance, 4);
+test('lines keep their place through everything you did above them', () => {
+  const yours = [edit(0, 0, ['a', 'b', 'c']), edit(5, 7, [], 3), edit(12, 13, ['d', 'e'], 1)];
+  assert.equal(judge(edit(30, 32, ['x', 'y']), yours), 'ambient 32-34');
+  assert.equal(judge(edit(3, 4, ['x']), yours), 'near 6-7');
 });
 
-test('a proximity window of zero disables near misses but keeps collisions', () => {
-  assert.equal(classifyProximity({ start: 0, end: 5 }, [{ start: 6, end: 7 }], 0).severity, 'ambient');
-  assert.equal(classifyProximity({ start: 0, end: 5 }, [{ start: 5, end: 7 }], 0).severity, 'collision');
+test('the same edit on both sides is not a conflict, or worth a mark', () => {
+  const same = edit(10, 12, ['x']);
+  assert.equal(judge(same, [edit(10, 12, ['x'])]), undefined);
+  assert.equal(judge({ ...same, unterminated: true }, [edit(10, 12, ['x'])]), 'collision 10-11');
+  assert.deepEqual(without([same, edit(20, 21, ['y'])], [same]), [edit(20, 21, ['y'])]);
 });
 
-test('with no local edits everything is ambient', () => {
-  const result = classifyProximity({ start: 10, end: 20 }, [], 3);
-  assert.equal(result.severity, 'ambient');
-  assert.equal(result.nearest, undefined);
-});
-
-test('the worst nearby edit wins', () => {
-  const result = classifyProximity(
-    { start: 10, end: 12 },
-    [
-      { start: 100, end: 101 },
-      { start: 11, end: 13 },
-      { start: 50, end: 51 }
-    ],
-    3
-  );
-  assert.equal(result.severity, 'collision');
-  assert.deepEqual(result.nearest, { start: 11, end: 13 });
-});
-
-test('an insertion inside your edited region collides', () => {
-  const result = classifyProximity({ start: 12, end: 12 }, [{ start: 10, end: 15 }], 3);
-  assert.equal(result.severity, 'collision');
-});
-
-test('two insertions claiming the same seam collide', () => {
-  // Both sides add lines at the same point; git cannot decide an order for them.
-  const result = classifyProximity({ start: 12, end: 12 }, [{ start: 12, end: 12 }], 3);
-  assert.equal(result.severity, 'collision');
-  assert.equal(result.distance, 0);
-});
-
-test('an insertion a few lines from your edit is only a near miss', () => {
-  const result = classifyProximity({ start: 20, end: 20 }, [{ start: 10, end: 18 }], 3);
-  assert.equal(result.severity, 'nearMiss');
-  assert.equal(result.distance, 2);
-});
-
-test('severity ranking picks the strongest signal', () => {
-  assert.equal(maxSeverity(['ambient', 'nearMiss', 'ambient']), 'nearMiss');
-  assert.equal(maxSeverity(['nearMiss', 'collision']), 'collision');
-  assert.equal(maxSeverity([]), 'ambient');
+test('work that landed upstream moves things but collides with nothing', () => {
+  const upstream = edit(10, 12, ['u', 'v', 'w']);
+  const own = edit(30, 31, ['mine'], 1);
+  assert.equal(judge(edit(11, 12, ['x']), [upstream, own], [own]), 'ambient 10-13');
+  assert.equal(judge(edit(31, 32, ['x']), [upstream, own], [own]), 'collision 32-33');
 });

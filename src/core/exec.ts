@@ -1,112 +1,117 @@
 /**
- * Subprocess helper for git.
+ * Runs git.
  *
- * Every call goes through `execFile` with an argument array — never a shell string — so
- * branch names, paths, and pull request titles coming from a remote repository cannot be
- * interpreted as shell syntax. Interactive prompts are disabled too: a credential helper
- * or pager waiting on stdin would hang the extension host with no visible cause.
+ * Arguments are always an array and never pass through a shell, so nothing a remote
+ * repository gets to name can be read as shell syntax. And nothing here may ever prompt:
+ * GitRay runs on a timer, and a credential dialog on a timer is worse than a missing mark.
  */
 
-import { execFile } from 'node:child_process';
-import type { ExecFileOptions } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 export interface RunOptions {
-  cwd: string;
-  /** Milliseconds before the process is killed. */
-  timeout?: number;
-  /** Bytes of stdout to keep before truncating. */
-  maxBuffer?: number;
-  /** Treat these exit codes as success. Useful for git's "no, but that's an answer" codes. */
-  okExitCodes?: number[];
-  signal?: AbortSignal;
+  /** Sent to git's standard input. */
+  input?: string;
+  /** Receives output as it arrives, instead of it being collected and returned. */
+  onText?: (text: string) => void;
+  /** Exit codes, besides 0, that are answers rather than failures. */
+  ok?: readonly number[];
+  /** Talks to a remote: given minutes rather than seconds, and not counted as local work. */
+  network?: boolean;
 }
 
-export interface RunResult {
-  stdout: string;
-  stderr: string;
-  code: number;
-}
-
-export class CommandError extends Error {
+export class GitError extends Error {
   constructor(
-    readonly command: string,
-    readonly args: readonly string[],
-    readonly code: number,
-    readonly stderr: string,
-    readonly timedOut: boolean
+    args: readonly string[],
+    readonly stderr: string
   ) {
-    const detail = stderr.trim().split('\n')[0] || `exit code ${code}`;
-    super(`${command} ${args.join(' ')} failed: ${detail}`);
-    this.name = 'CommandError';
+    super(`git ${args.join(' ').slice(0, 200)} failed: ${stderr.trim().split('\n')[0]}`);
+    this.name = 'GitError';
   }
 }
 
-const DEFAULT_TIMEOUT = 30_000;
-const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
+const LOCAL_TIMEOUT_MS = 60_000;
+/** The first fetch of a large repository's pull requests can take a while on a slow line. */
+const NETWORK_TIMEOUT_MS = 5 * 60_000;
 
 /**
- * Environment tweaks every git call runs with.
- *
- * `GIT_TERMINAL_PROMPT` stops a credential helper from blocking on a prompt nobody can
- * see. `GIT_OPTIONAL_LOCKS=0` keeps read-only commands from taking the index lock, which
- * would otherwise make GitRay's background polling contend with the user's own git
- * operations.
+ * Local git processes allowed at once. Starting one holds the thread every extension
+ * shares for a millisecond or two, so a burst is spread out rather than started together.
  */
-export function gitEnv(): NodeJS.ProcessEnv {
-  // Built once. Copying the whole environment is not free — on Windows it is large — and
-  // it was being done for every git process, which a profile of a large repository showed
-  // as a tenth of a second of the extension host's thread per startup.
-  cachedEnv ??= {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_OPTIONAL_LOCKS: '0',
-    GIT_PAGER: 'cat',
-    NO_COLOR: '1'
-  };
-  return cachedEnv;
+const MAX_RUNNING = 6;
+let running = 0;
+const waiting: (() => void)[] = [];
+
+export async function runGit(
+  cwd: string,
+  args: readonly string[],
+  options: RunOptions = {}
+): Promise<string> {
+  if (options.network) return start(cwd, args, options);
+
+  if (running < MAX_RUNNING) running++;
+  // Whoever finishes hands its place straight over, so the count stays right.
+  else await new Promise<void>((resolve) => waiting.push(resolve));
+  try {
+    return await start(cwd, args, options);
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
+function start(cwd: string, args: readonly string[], options: RunOptions): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, { cwd, env: gitEnv(), windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const timer = setTimeout(
+      () => {
+        timedOut = true;
+        child.kill();
+      },
+      options.network ? NETWORK_TIMEOUT_MS : LOCAL_TIMEOUT_MS
+    );
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', options.onText ?? ((text: string) => (stdout += text)));
+    child.stderr.on('data', (text: string) => {
+      if (stderr.length < 10_000) stderr += text;
+    });
+    // Git may exit without reading everything it was sent; its exit code is what counts.
+    child.stdin.on('error', () => {});
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(new GitError(args, error.message));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new GitError(args, 'timed out'));
+      else if (code === 0 || options.ok?.includes(code ?? -1)) resolve(stdout);
+      else reject(new GitError(args, stderr || `exit code ${code}`));
+    });
+    child.stdin.end(options.input);
+  });
 }
 
 let cachedEnv: NodeJS.ProcessEnv | undefined;
 
-export function run(
-  command: string,
-  args: readonly string[],
-  options: RunOptions
-): Promise<RunResult> {
-  const execOptions: ExecFileOptions = {
-    cwd: options.cwd,
-    timeout: options.timeout ?? DEFAULT_TIMEOUT,
-    maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
-    env: gitEnv(),
-    windowsHide: true,
-    // Never route through a shell: arguments must stay arguments.
-    shell: false
+/** Built once: copying the environment for every process adds up, on Windows especially. */
+function gitEnv(): NodeJS.ProcessEnv {
+  cachedEnv ??= {
+    ...process.env,
+    // Never prompt, in a terminal, through a credential manager's window, or through ssh.
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    SSH_ASKPASS_REQUIRE: 'never',
+    // Reading must not take the index lock out from under the user's own git commands.
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_PAGER: 'cat',
+    // One error message is recognised by its text; see Git.fetch.
+    LC_ALL: 'en_US.UTF-8',
+    LANG: 'en_US.UTF-8'
   };
-  if (options.signal) {
-    execOptions.signal = options.signal;
-  }
-
-  return new Promise((resolve, reject) => {
-    execFile(command, [...args], execOptions, (error, stdout, stderr) => {
-      const out = typeof stdout === 'string' ? stdout : stdout.toString('utf8');
-      const err = typeof stderr === 'string' ? stderr : stderr.toString('utf8');
-
-      if (!error) {
-        resolve({ stdout: out, stderr: err, code: 0 });
-        return;
-      }
-
-      const code = typeof (error as { code?: unknown }).code === 'number'
-        ? (error as unknown as { code: number }).code
-        : 1;
-
-      if (options.okExitCodes?.includes(code)) {
-        resolve({ stdout: out, stderr: err, code });
-        return;
-      }
-
-      const timedOut = (error as { killed?: boolean }).killed === true;
-      reject(new CommandError(command, args, code, err || error.message, timedOut));
-    });
-  });
+  return cachedEnv;
 }

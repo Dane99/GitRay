@@ -6,7 +6,6 @@ node_modules/**
 src/**
 test/**
 scripts/**
-fixtures/**
 out/**
 **/*.ts
 **/*.map

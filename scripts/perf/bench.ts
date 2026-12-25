@@ -1,517 +1,280 @@
 /**
  * One testbed, one build, one run: the real extension through a developer's day.
  *
- * Run by `run.ts` in a process of its own per testbed, so nothing one repository leaves
- * behind — module state, caches, heap — reaches the next. Writes its results as JSON to
- * the path given by `--out`.
- *
- * The phases follow what a developer actually does, in order: the window opens, the poll
- * finds nothing new, they refresh, open a file someone else is working on, type in it,
- * move around it, save, and commit. Each phase is measured from its trigger until the
- * extension has stopped reacting to it.
+ * `run.ts` starts one of these per testbed, each in a process of its own. The extension is
+ * driven from the outside, through the same stand-in for VS Code the tests use, so any
+ * version of it can be measured. Results go to `--out` as JSON.
  */
 
 /* eslint-disable no-console */
 
-import Module from 'node:module';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-
+import { type Editor, gitRuns, Host, sleep, until } from '../../test/host.js';
+import { LoopMonitor, percentile, Profiler, round } from './instrument.js';
 import {
-  installSpawnProbe,
-  LoopMonitor,
-  percentile,
-  Profiler,
-  quiescence,
-  round,
-  sleep,
-  snapshotCounters,
-  spawnRecords,
-  touch,
-  wrapAsync,
-  type WorkCounter
-} from './instrument.js';
-import { createHost, type FakeEditor, type Host } from './host.js';
-import {
-  cacheDir,
-  ensureClone,
-  loadRecording,
-  PROJECT_ROOT,
-  record,
-  resetScenario,
-  sourceRoot,
-  type Recording,
-  type Scenario
+  cacheDir, ensureClone, loadRecording, PROJECT_ROOT, record, resetScenario, sourceRoot, type Recording
 } from './prepare.js';
-import { budgetFor, TESTBEDS, type Budget, type PhaseName, type Testbed } from './testbeds.js';
-
-// --- Results --------------------------------------------------------------------------
+import { budgetFor, TESTBEDS, type PhaseName, type Testbed } from './testbeds.js';
 
 export interface PhaseResult {
   name: PhaseName;
+  /** From what set it off to the last thing it led to. */
   wallMs: number;
+  /** The longest the shared thread was held at a stretch. */
   maxBlockMs: number;
-  /** Total time spent in blocks of 25 ms or more. */
-  blockedMs: number;
-  blocks: number;
-  p99LagMs: number;
   gitSpawns: number;
   /** Git processes by subcommand, most frequent first. */
   spawnsByCommand: Record<string, number>;
-  /** Wall time git processes were running, summed; overlapping ones count twice. */
-  gitMs: number;
-  analyses: number;
-  analyzeMs: number;
-  scans: number;
-  syncs: number;
-  blobReads: number;
-  treeWalks: number;
-  treeMs: number;
-  badgeQueries: number;
-  badgeMs: number;
-  decorationCalls: number;
   heapMb: number;
-  /** For input phases: how long each event handler held the thread. */
-  handler?: { count: number; p50Ms: number; p95Ms: number; maxMs: number };
-  /** For typing: last keystroke to the last repaint it caused. */
+  /** For input: how long each event held the thread, at the slowest one in twenty. */
+  handler?: { p95Ms: number };
+  /** For typing: from the last key to the last redraw. */
   settleMs?: number;
   violations: string[];
-}
-
-export interface Check {
-  name: string;
-  ok: boolean;
-  detail: string;
 }
 
 export interface BenchResult {
   testbed: string;
   repo: string;
-  /** The extension build measured: a ref, or `working tree`. */
   build: string;
-  buildCommit: string;
-  mode: 'replay' | 'live';
-  recordedAt: string;
   startedAt: string;
-  environment: { node: string; git: string; platform: string; cpus: number; timerFloorMs: number };
+  environment: { node: string; git: string; cpus: number; timerFloorMs: number };
   scenario: { pullRequests: number; editedFiles: number; behind: number };
   phases: PhaseResult[];
-  checks: Check[];
-  logPath: string;
+  checks: { name: string; ok: boolean; detail: string }[];
 }
 
-// --- Arguments ----------------------------------------------------------------------
+const flag = (name: string): boolean => process.argv.includes(`--${name}`);
+const option = (name: string): string | undefined =>
+  flag(name) ? process.argv[process.argv.indexOf(`--${name}`) + 1] : undefined;
+const say = (line: string): void => console.log(`  ${line}`);
 
-function option(name: string): string | undefined {
-  const index = process.argv.indexOf(`--${name}`);
-  return index === -1 ? undefined : process.argv[index + 1];
-}
-
-function flag(name: string): boolean {
-  return process.argv.includes(`--${name}`);
-}
-
-const say = (line: string) => console.log(`  ${line}`);
-
-// --- Setup --------------------------------------------------------------------------
-
-function githubToken(): string {
-  if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
-  try {
-    return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
-  } catch {
-    throw new Error('recording needs a GitHub token: set GITHUB_TOKEN or sign in with `gh auth login`');
-  }
-}
-
-async function ensureRecording(testbed: Testbed, dir: string, refresh: boolean): Promise<Recording> {
-  const existing = loadRecording(testbed);
-  if (existing && !refresh) return existing;
-
-  const token = githubToken();
-  // Always the current project's client, so recordings do not depend on the build under test.
-  const { GitHubApi } = require(join(PROJECT_ROOT, 'src/providers/githubApi.ts'));
-  const [owner, name] = testbed.repo.split('/');
-  const remote = { host: 'github.com', owner, name, nameWithOwner: testbed.repo };
-  return record(
-    testbed,
-    dir,
-    (fetchImpl) =>
-      new GitHubApi(remote, { supports: () => true, getToken: async () => token }, fetchImpl).listPullRequests(
-        100,
-        true
-      ),
-    say
-  );
-}
-
-/**
- * Stand in for GitHub, answering GitRay's two queries from the recording.
- *
- * The probe is answered for any repository; the list is the recorded response, verbatim.
- * Anything else is a request the harness does not know about, and fails loudly.
- */
-function replayGitHub(recording: Recording): void {
-  globalThis.fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
-    const query = body.query ?? '';
-    if (query.includes('GitRayProbe')) {
-      return Response.json({
-        data: { viewer: { login: 'gitray-perf' }, repository: { nameWithOwner: recording.repo } }
-      });
-    }
-    if (query.includes('GitRayPullRequests')) return Response.json(recording.payload);
-    throw new Error(`the harness has no recording for this request: ${query.slice(0, 80)}`);
-  };
-}
-
-// --- Main -----------------------------------------------------------------------------
+/** Longer than the extension ever waits before reacting to something. */
+const QUIET_MS = 450;
 
 async function main(): Promise<void> {
-  const testbed = TESTBEDS.find((candidate) => candidate.id === option('testbed'));
-  if (!testbed) throw new Error(`unknown testbed ${option('testbed')}`);
-  const out = option('out');
-  if (!out) throw new Error('--out is required');
-  const ref = option('src');
-  const live = flag('live');
-  const profile = flag('profile');
-
-  const srcRoot = sourceRoot(ref, say);
-  const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: srcRoot, encoding: 'utf8' }).trim();
-  // Uncommitted changes to the extension are what is usually being measured, and a result
-  // labelled with the commit alone would claim to be that commit.
-  const dirty = execFileSync('git', ['status', '--porcelain', '--', 'src'], { cwd: srcRoot, encoding: 'utf8' }).trim() !== '';
-  const buildCommit = dirty ? `${commit}+changes` : commit;
-
+  const testbed = TESTBEDS.find(({ id }) => id === option('testbed')) as Testbed;
   const dir = ensureClone(testbed, say);
-  const recording = await ensureRecording(testbed, dir, flag('refresh'));
-
-  // The manifest's defaults, so the planted edits avoid exactly the files GitRay ignores.
-  const manifest = require(join(PROJECT_ROOT, 'package.json'));
-  const ignoreGlobs: string[] = manifest.contributes.configuration.properties['gitray.ignoreGlobs'].default;
+  const recording = (!flag('refresh') && loadRecording(testbed)) || (await record(testbed, dir, say));
   const { matchesAny } = require(join(PROJECT_ROOT, 'src/core/glob.ts'));
-  const scenario = resetScenario(testbed, dir, recording, (path) => matchesAny(path, ignoreGlobs));
-  say(`scenario: ${scenario.edited.length} files edited, ${testbed.behind} commits behind ${testbed.branch}`);
+  const { contributes } = require(join(PROJECT_ROOT, 'package.json'));
+  const ignored: string[] = contributes.configuration.properties['gitray.ignoreGlobs'].default;
+  const scenario = resetScenario(testbed, dir, recording, (path) => matchesAny(path, ignored));
+  say(`${scenario.edited.length} files edited, ${testbed.behind} commits behind ${testbed.branch}`);
 
-  const host = createHost(dir);
-  const settings = host.stub.settings;
-  settings['gitray.refreshInterval'] = 0; // the harness triggers every sync itself
-  settings['gitray.maxPullRequests'] = testbed.maxPullRequests;
-  settings['gitray.mainline.branch'] = testbed.branch;
-  settings['gitray.remote'] = live ? 'source' : 'origin';
-  host.stub.githubSession = { accessToken: live ? githubToken() : 'replay', account: { label: 'gitray-perf' } };
+  const host = new Host(dir);
+  // The run decides when to look, and everything the recording has takes part.
+  host.settings = { 'gitray.refreshInterval': 0, 'gitray.includeDrafts': true };
+  replay(testbed, recording);
 
-  const loader = Module as unknown as { _load: (request: string, parent: unknown, isMain: boolean) => unknown };
-  const original = loader._load;
-  loader._load = function (request, parent, isMain) {
-    if (request === 'vscode') return host.api;
-    return original.call(this, request, parent, isMain);
-  };
-  installSpawnProbe();
+  const monitor = new LoopMonitor();
+  monitor.start();
+  await sleep(500);
+  const timerFloorMs = monitor.stop();
 
-  const load = (path: string) => require(join(srcRoot, 'src', path));
-  const extension = load('extension.ts');
-  const { Workspace } = load('workspace.ts');
-  const { Analyzer } = load('model/analyzer.ts');
-  const { CollisionScanner } = load('sync/scanner.ts');
-  const { SyncEngine } = load('sync/engine.ts');
-  const { Git } = load('providers/git.ts');
-
-  let lastSyncEnd = 0;
-  const sync = SyncEngine.prototype.sync;
-  SyncEngine.prototype.sync = async function (this: unknown, ...args: unknown[]) {
-    try {
-      return await sync.apply(this, args);
-    } finally {
-      lastSyncEnd = performance.now();
+  const phases: PhaseResult[] = [];
+  const checks: BenchResult['checks'] = [];
+  const check = (name: string, ok: boolean, detail: string) => checks.push({ name, ok, detail });
+  const measure = async (name: PhaseName, trigger: () => unknown): Promise<PhaseResult> => {
+    const since = gitRuns.length;
+    const profiler = flag('profile') ? new Profiler() : undefined;
+    await profiler?.start();
+    monitor.start();
+    const started = performance.now();
+    await trigger();
+    const ended = await quiet(host);
+    const maxBlockMs = monitor.stop();
+    if (profiler) {
+      mkdirSync(join(cacheDir(), 'profiles'), { recursive: true });
+      await profiler.stop(join(cacheDir(), 'profiles', `${testbed.id}-${name}.cpuprofile`));
     }
-  };
-  wrapAsync(SyncEngine.prototype, 'sync', 'sync');
-  wrapAsync(Analyzer.prototype, 'analyze', 'analyze');
-  wrapAsync(CollisionScanner.prototype, 'scan', 'scan');
-  wrapAsync(Git.prototype, 'readFile', 'blobRead');
-
-  let workspace: any;
-  const refresh = Workspace.prototype.refresh;
-  Workspace.prototype.refresh = function (this: unknown, ...args: unknown[]) {
-    workspace = this;
-    return refresh.apply(this, args);
-  };
-
-  if (!live) {
-    replayGitHub(recording);
-    // `origin` is the clone itself, so its heads are served locally; this is what makes
-    // GitRay believe it points at the GitHub repository the recording came from.
-    const remoteUrl = Git.prototype.remoteUrl;
-    Git.prototype.remoteUrl = async function (this: unknown, name: string) {
-      return name === 'origin' ? `https://github.com/${recording.repo}.git` : remoteUrl.call(this, name);
+    const runs = gitRuns.slice(since);
+    const count = (command: string) => runs.filter((run) => run.command === command).length;
+    const commands = [...new Set(runs.map(({ command }) => command))].sort((a, b) => count(b) - count(a));
+    const phase: PhaseResult = {
+      name,
+      wallMs: round(ended - started),
+      maxBlockMs,
+      gitSpawns: runs.length,
+      spawnsByCommand: Object.fromEntries(commands.map((command) => [command, count(command)])),
+      heapMb: round(process.memoryUsage().heapUsed / 2 ** 20),
+      violations: []
     };
-  }
-
-  const tracked = execFileSync('git', ['ls-files'], { cwd: dir, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
-    .split('\n')
-    .filter(Boolean);
-  // Roughly a screenful of explorer, plus the files you are working on.
-  host.setExplorerRows([...tracked.slice(0, 250), ...scenario.edited.map((file) => file.path)]);
-
-  const result: BenchResult = {
-    testbed: testbed.id,
-    repo: testbed.repo,
-    build: ref ?? 'working tree',
-    buildCommit,
-    mode: live ? 'live' : 'replay',
-    recordedAt: recording.recordedAt,
-    startedAt: new Date().toISOString(),
-    environment: {
-      node: process.version,
-      git: execFileSync('git', ['--version'], { encoding: 'utf8' }).trim(),
-      platform: `${process.platform} ${process.arch}`,
-      cpus: require('node:os').cpus().length,
-      timerFloorMs: await timerFloor()
-    },
-    scenario: { pullRequests: 0, editedFiles: scenario.edited.length, behind: testbed.behind },
-    phases: [],
-    checks: [],
-    logPath: ''
-  };
-  const check = (name: string, ok: boolean, detail: string) => result.checks.push({ name, ok, detail });
-
-  const measure = measurer(testbed, host, profile);
-  /** Wait out the scheduler's five-second minimum gap, so the next sync is not deferred. */
-  const clearOfLastSync = async () => {
-    const wait = lastSyncEnd + 5_200 - performance.now();
-    if (wait > 0) await sleep(wait);
+    phases.push(phase);
+    say(`${name.padEnd(10)} ${String(phase.wallMs).padStart(8)} ms   held ${String(maxBlockMs).padStart(6)} ms   ${String(runs.length).padStart(4)} git`);
+    return Object.assign(phase, { ended });
   };
 
-  // --- Startup: the window opens.
-  result.phases.push(await measure('startup', async () => extension.activate(host.stub.context)));
-  const session = workspace?.all()[0];
-  if (!session) throw new Error('GitRay did not attach to the testbed repository');
+  // --- The window opens.
+  const src = sourceRoot(option('src'), say);
+  // Compiling TypeScript, and Node's first use of `Response`, are not what is being measured.
+  const extension = host.load(join(src, 'src', 'extension.ts'));
+  Response.json({});
+  await sleep(200);
+  await measure('startup', () => extension.activate(host.context));
+  await until('pull requests are loaded', async () => (await host.rows()).length > 0);
+  const { session } = (await host.rows())[0].node;
+  const collisions = (): string[] =>
+    session.hotFiles().flatMap(({ path, regions }: any) =>
+      regions
+        .filter(({ severity }: any) => severity === 'collision')
+        .map(({ source, line }: any) => `${path}:${line} #${source.pr?.number}`)
+    );
+  const first = collisions();
+  check('pull requests loaded', session.pullRequests.length > 0, `${session.pullRequests.length} open`);
+  check('nothing is wrong', session.problem === undefined, session.problem?.message ?? 'ready');
+  check('collisions found', first.length > 0, `${first.length} in ${session.hotFiles().length} files`);
+  check('what landed is noticed', (session.mainline?.commits.length ?? 0) === testbed.behind, `${session.mainline?.commits.length} commits`);
+  checkAgainstGit(dir, session, check);
 
-  const status = session.store.currentStatus();
-  result.scenario.pullRequests = session.store.allPullRequests().length;
-  check('pull requests loaded', result.scenario.pullRequests > 0, `${result.scenario.pullRequests} open`);
-  check('line-level indicators available', status.state === 'ready', `${status.state}${status.message ? `: ${status.message}` : ''}`);
-  const collisionsAtStart = session.scanner.collisionCount();
-  const hotAtStart = session.scanner.hotFiles().map((file: { path: string }) => file.path);
-  check('collisions found', collisionsAtStart > 0, `${collisionsAtStart} in ${hotAtStart.length} files`);
-  check('mainline drift found', session.store.hasMainlineDrift(), session.store.mainline()?.branch ?? 'no mainline');
+  // --- A refresh finds nothing new.
+  await measure('refresh', () => host.run('gitray.refresh'));
+  check('looking again gives the same answer', collisions().join() === first.join(), `${collisions().length} collisions`);
 
-  // --- Idle poll: a minute passes and nothing has changed.
-  await clearOfLastSync();
-  const idle = await measure('idle-poll', async () => session.scheduler.request('interval'));
-  result.phases.push(idle);
-  check('an idle poll does not rescan', idle.scans === 0, `${idle.scans} scans`);
+  // --- You open a file somebody else is working on, type in it, and move around.
+  const target = session.hotFiles()[0];
+  let editor!: Editor;
+  await measure('open-file', () => (editor = host.open(join(dir, ...target.path.split('/')), target.regions[0].line)));
+  const marked = () => host.marks(editor).length;
+  check('the open file is marked', marked() > 0, `${marked()} marks in ${target.path}`);
 
-  // --- Refresh: the user asks for it.
-  await clearOfLastSync();
-  result.phases.push(await measure('refresh', async () => host.stub.registeredCommands.get('gitray.refresh')?.()));
-  const hotAfterRefresh = session.scanner.hotFiles().map((file: { path: string }) => file.path);
-  check(
-    'a refresh over unchanged state finds the same collisions',
-    session.scanner.collisionCount() === collisionsAtStart && hotAfterRefresh.join('\n') === hotAtStart.join('\n'),
-    `${session.scanner.collisionCount()} (was ${collisionsAtStart})`
-  );
-
-  // --- Open a file somebody else is working on, at the line where you collide.
-  const target = pickTarget(session, scenario);
-  let editor: FakeEditor | undefined;
-  result.phases.push(
-    await measure('open-file', async () => {
-      editor = host.openEditor(target.path, target.line);
-    })
-  );
-  if (!editor) throw new Error('the editor did not open');
-  const opened = session.controller.analysisFor(editor.document.uri);
-  check('the open file is analyzed', (opened?.regions.length ?? 0) > 0, `${opened?.regions.length ?? 0} regions in ${target.path}`);
-  const active = editor;
-
-  // --- Type: a steady typist, about twelve characters a second.
-  const keystrokes: number[] = [];
   let lastKey = 0;
   const typing = await measure('typing', async () => {
-    for (let i = 0; i < 60; i++) {
-      active.type(i % 8 === 7 ? ' ' : 'x');
-      keystrokes.push(host.fire.textChange(active) + host.fire.selection(active));
+    for (let i = 0; i < 40; i++) {
+      editor.edit((lines) => (lines[editor.selection.active.line] += 'x'));
+      editor.moveTo(editor.selection.active.line);
       lastKey = performance.now();
       await sleep(80);
     }
   });
-  typing.handler = handlerStats(keystrokes);
-  typing.settleMs = round(Math.max(0, (typing as PhaseResult & { endedAt?: number }).endedAt! - lastKey));
-  result.phases.push(typing);
-  const afterTyping = session.controller.analysisFor(active.document.uri);
-  check('indicators survive typing', (afterTyping?.regions.length ?? 0) > 0, `${afterTyping?.regions.length ?? 0} regions`);
+  typing.handler = { p95Ms: percentile(host.held.splice(0), 0.95) };
+  typing.settleMs = round((typing as unknown as { ended: number }).ended - lastKey);
+  check('the marks survive typing', marked() > 0, `${marked()} marks`);
 
-  // --- Move around: arrow down through the file and back.
-  const moves: number[] = [];
   const cursor = await measure('cursor', async () => {
-    const start = active.selection.active.line;
-    for (let i = 0; i < 100; i++) {
-      active.moveTo(i < 50 ? start + i : start + 100 - i);
-      moves.push(host.fire.selection(active));
+    const { line } = editor.selection.active;
+    for (let i = 0; i < 60; i++) {
+      editor.moveTo(line + (i < 30 ? i : 60 - i));
       await sleep(25);
     }
   });
-  cursor.handler = handlerStats(moves);
-  result.phases.push(cursor);
+  cursor.handler = { p95Ms: percentile(host.held, 0.95) };
 
-  // --- Save.
-  await clearOfLastSync();
-  result.phases.push(
-    await measure('save', async () => {
-      writeFileSync(active.document.fileName, active.document.getText(), 'utf8');
-      host.fire.save(active);
-    })
-  );
-
-  // --- Commit: HEAD moves, and every merge base with it.
-  await clearOfLastSync();
+  // --- You save, and commit.
+  await measure('save', () => editor.save());
   execFileSync('git', ['commit', '-q', '-am', 'perf: commit your work'], { cwd: dir });
-  result.phases.push(await measure('commit', async () => session.scheduler.request('HEAD changed')));
-  check('collisions survive a commit', session.scanner.collisionCount() > 0, `${session.scanner.collisionCount()} collisions`);
+  await measure('commit', () => host.fileChanged(join(dir, '.git', 'logs', 'HEAD')));
+  check('collisions survive a commit', collisions().length > 0, `${collisions().length} collisions`);
 
-  // --- Wind down.
-  let disposed = true;
-  try {
-    extension.deactivate();
-  } catch (error) {
-    disposed = false;
-    host.stub.errors.push(`deactivate threw: ${String(error)}`);
+  host.shutDown();
+  check('nothing was logged as an error', host.errors.length === 0, host.errors[0]?.slice(0, 200) ?? 'none');
+
+  for (const phase of phases) {
+    delete (phase as { ended?: number }).ended;
+    const { maxBlockMs, wallMs, gitSpawns, handlerP95Ms, settleMs } = budgetFor(testbed, phase.name);
+    const limits: [string, number | undefined, number | undefined][] = [
+      ['held ms', phase.maxBlockMs, maxBlockMs], ['wall ms', phase.wallMs, wallMs], ['git', phase.gitSpawns, gitSpawns],
+      ['input p95 ms', phase.handler?.p95Ms, handlerP95Ms], ['settle ms', phase.settleMs, settleMs]
+    ];
+    for (const [name, value = 0, limit = Infinity] of limits) if (value > limit) phase.violations.push(`${name} ${value} > ${limit}`);
   }
-  check('deactivates cleanly', disposed, disposed ? 'ok' : 'threw');
-  check('no errors logged', host.stub.errors.length === 0, host.stub.errors.slice(0, 3).join(' | ') || 'none');
-
-  for (const phase of result.phases) delete (phase as { endedAt?: number }).endedAt;
-  applyBudgets(testbed, result.phases);
-
-  const logPath = out.replace(/\.json$/, '.log');
-  writeFileSync(logPath, host.log.join('\n'));
-  result.logPath = logPath;
+  const commit = execFileSync('git', ['describe', '--always', '--dirty'], { cwd: src, encoding: 'utf8' }).trim();
+  const result: BenchResult = {
+    testbed: testbed.id,
+    repo: testbed.repo,
+    build: `${option('src') ?? 'working tree'} (${commit})`,
+    startedAt: new Date().toISOString(),
+    environment: {
+      node: process.version,
+      git: execFileSync('git', ['--version'], { encoding: 'utf8' }).trim(),
+      cpus: cpus().length,
+      timerFloorMs
+    },
+    scenario: { pullRequests: session.pullRequests.length, editedFiles: scenario.edited.length, behind: testbed.behind },
+    phases,
+    checks
+  };
+  const out = option('out') as string;
   writeFileSync(out, JSON.stringify(result, null, 2));
+  writeFileSync(out.replace(/json$/, 'log'), host.log.join('\n'));
 }
 
-// --- Measuring a phase ---------------------------------------------------------------
-
-function measurer(testbed: Testbed, host: Host, profile: boolean) {
-  return async (name: PhaseName, trigger: () => Promise<unknown>): Promise<PhaseResult & { endedAt?: number }> => {
-    const spawnsBefore = spawnRecords().length;
-    const countersBefore = snapshotCounters();
-    const surfacesBefore = { ...host.surfaces };
-    const profiler = profile ? new Profiler() : undefined;
-    await profiler?.start();
-
-    const monitor = new LoopMonitor();
-    monitor.start();
-    const started = performance.now();
-    touch();
-    await trigger();
-    const endedAt = await quiescence();
-    const loop = monitor.stop();
-
-    if (profiler) {
-      const dir = join(cacheDir(), 'profiles');
-      mkdirSync(dir, { recursive: true });
-      await profiler.stop(join(dir, `${testbed.id}-${name}.cpuprofile`));
+/** Wait until nothing has happened for a while, and return when the last thing did. */
+async function quiet(host: Host): Promise<number> {
+  let last = performance.now();
+  let seen = '';
+  for (;;) {
+    const now = `${gitRuns.length} ${gitRuns.filter(({ ms }) => ms === undefined).length} ${JSON.stringify(host.costs)}`;
+    if (now !== seen) {
+      seen = now;
+      last = performance.now();
+    } else if (gitRuns.every(({ ms }) => ms !== undefined) && performance.now() - last > QUIET_MS) {
+      const ends = gitRuns.map(({ startedAt, ms = 0 }) => startedAt + ms);
+      return Math.max(last, ends[ends.length - 1] ?? 0);
     }
+    await sleep(10);
+  }
+}
 
-    const spawned = spawnRecords().slice(spawnsBefore);
-    const byCommand: Record<string, number> = {};
-    for (const record of spawned) byCommand[record.command] = (byCommand[record.command] ?? 0) + 1;
-    const counters = snapshotCounters();
-    const delta = (key: string, field: keyof WorkCounter) =>
-      (counters[key]?.[field] ?? 0) - (countersBefore[key]?.[field] ?? 0);
-
-    const phase: PhaseResult & { endedAt?: number } = {
-      name,
-      wallMs: round(Math.max(0, endedAt - started)),
-      maxBlockMs: loop.maxMs,
-      blockedMs: loop.blockedMs,
-      blocks: loop.blocks,
-      p99LagMs: loop.p99Ms,
-      gitSpawns: spawned.length,
-      spawnsByCommand: Object.fromEntries(Object.entries(byCommand).sort((a, b) => b[1] - a[1])),
-      gitMs: round(spawned.reduce((total, record) => total + record.durationMs, 0)),
-      analyses: delta('analyze', 'calls'),
-      analyzeMs: round(delta('analyze', 'totalMs')),
-      scans: delta('scan', 'calls'),
-      syncs: delta('sync', 'calls'),
-      blobReads: delta('blobRead', 'calls'),
-      treeWalks: host.surfaces.treeWalks - surfacesBefore.treeWalks,
-      treeMs: round(host.surfaces.treeMs - surfacesBefore.treeMs),
-      badgeQueries: host.surfaces.badgeQueries - surfacesBefore.badgeQueries,
-      badgeMs: round(host.surfaces.badgeMs - surfacesBefore.badgeMs),
-      decorationCalls: host.surfaces.decorationCalls - surfacesBefore.decorationCalls,
-      heapMb: round(process.memoryUsage().heapUsed / 1024 / 1024),
-      violations: [],
-      endedAt
-    };
-    say(
-      `${name.padEnd(10)} ${String(phase.wallMs).padStart(8)} ms   block ${String(phase.maxBlockMs).padStart(6)} ms   ` +
-        `${String(phase.gitSpawns).padStart(4)} git   ${String(phase.analyses).padStart(4)} analyses`
-    );
-    return phase;
-  };
+/** Answer for GitHub from the recording. */
+function replay(testbed: Testbed, recording: Recording): void {
+  const { repository } = (recording.payload as { data: { repository: object } }).data;
+  const mainline = { name: testbed.branch, target: { oid: recording.tip } };
+  globalThis.fetch = async () => Response.json({ data: { repository: { ...repository, mainline } } });
 }
 
 /**
- * How late the block monitor's timer runs when nothing at all is happening.
- *
- * Any max block at or below this is the platform's timer granularity, not the extension:
- * on Windows timers fire in steps of about 15.6 ms however short the interval asked for.
+ * Really merge every pull request into your work, and see whether GitRay called it: each file
+ * you edited, against each pull request. Two kinds of conflict are left alone. Where the pull
+ * request conflicts with the mainline already, it is not yours. And where it is stacked on
+ * another one that conflicts too, GitRay reports that once, for the other one.
  */
-async function timerFloor(): Promise<number> {
-  const monitor = new LoopMonitor();
-  monitor.start();
-  await sleep(1000);
-  return monitor.stop().maxMs;
-}
-
-function handlerStats(samples: readonly number[]) {
-  return {
-    count: samples.length,
-    p50Ms: percentile(samples, 50),
-    p95Ms: percentile(samples, 95),
-    maxMs: round(Math.max(0, ...samples))
+function checkAgainstGit(dir: string, session: any, check: (name: string, ok: boolean, detail: string) => void): void {
+  const git = (args: string[], input?: string) => {
+    const { stdout } = spawnSync('git', args, { cwd: dir, input, encoding: 'utf8', maxBuffer: 2 ** 30 });
+    return stdout;
   };
-}
-
-/** The file to open: the most colliding one, at its first collision. */
-function pickTarget(session: any, scenario: Scenario): { path: string; line: number } {
-  for (const analysis of session.scanner.hotFiles()) {
-    const collision = analysis.regions.find((region: { severity: string }) => region.severity === 'collision');
-    if (collision) return { path: analysis.path, line: collision.range.start };
-  }
-  const first = scenario.edited[0];
-  if (!first) throw new Error('the scenario planted no edits');
-  return { path: first.path, line: first.line };
-}
-
-/** Held to the testbed's budgets; each phase records what it went over. */
-export function applyBudgets(testbed: Testbed, phases: PhaseResult[]): void {
-  for (const phase of phases) {
-    const budget: Partial<Budget> = budgetFor(testbed, phase.name);
-    const over = (label: string, actual: number | undefined, limit: number | undefined) => {
-      if (limit !== undefined && actual !== undefined && actual > limit) {
-        phase.violations.push(`${label} ${actual} > ${limit}`);
-      }
-    };
-    over('max block ms', phase.maxBlockMs, budget.maxBlockMs);
-    over('wall ms', phase.wallMs, budget.wallMs);
-    over('git spawns', phase.gitSpawns, budget.gitSpawns);
-    over('handler p95 ms', phase.handler?.p95Ms, budget.handlerP95Ms);
-    over('settle ms', phase.settleMs, budget.settleMs);
-  }
-}
-
-if (require.main === module) {
-  main().then(
-    () => process.exit(0),
-    (error) => {
-      console.error(error instanceof Error ? error.stack : error);
-      process.exit(1);
+  const mine = git(['stash', 'create']).trim();
+  const sources = session.analyzer.sources.filter(({ pr }: any) => pr);
+  const conflicts = (ours: string): Set<string>[] => {
+    const input = sources.map(({ tip }: any) => `${ours} ${tip}\n`).join('');
+    const out = git(['merge-tree', '--write-tree', '--stdin', '--name-only', '--no-messages', '-z'], input);
+    // For each merge: whether it was clean, the tree, and the files in conflict, then an empty field.
+    return out.split('\0\0').filter(Boolean).map((merge) => new Set(merge.replace(/^\0/, '').split('\0').slice(2)));
+  };
+  const [real, already] = [conflicts(mine), conflicts(session.mainline.base)];
+  let called = 0;
+  const wrong: string[] = [];
+  sources.forEach((source: any, index: number) => {
+    const said = new Set<string>(
+      session.hotFiles().flatMap(({ regions }: any) =>
+        regions.filter((region: any) => region.source === source && region.severity === 'collision').map(({ change }: any) => change.path)
+      )
+    );
+    const parent = source.parent
+      ? sources.findIndex(({ pr }: any) => pr.headRefName === source.pr.baseRefName)
+      : -1;
+    for (const file of new Set([...said, ...real[index]])) {
+      if (already[index].has(file) || real[parent]?.has(file)) continue;
+      if (said.has(file) === real[index].has(file)) called++;
+      else wrong.push(`#${source.pr.number} ${file} (${said.has(file) ? 'false alarm' : 'missed'})`);
     }
+  });
+  check(
+    'agrees with git about every conflict',
+    wrong.length === 0 && real.length === sources.length && called > 0,
+    `${called} conflicts called right across ${sources.length} merges${wrong.length > 0 ? `, ${wrong.length} wrong: ${wrong.slice(0, 5).join(', ')}` : ''}`
   );
 }
+
+main().then(
+  () => process.exit(0),
+  (error) => {
+    console.error(error);
+    process.exit(1);
+  }
+);

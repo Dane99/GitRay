@@ -1,48 +1,28 @@
 /**
- * Output channel logging.
+ * The GitRay output channel.
  *
- * GitRay runs in the background and touches git, so when something goes wrong the user
- * deserves a readable trail rather than a modal. Nothing here is ever shown as a popup.
+ * GitRay works in the background, so when something goes wrong there should be a readable
+ * trail rather than a popup.
  */
 
 import * as vscode from 'vscode';
 
 let channel: vscode.LogOutputChannel | undefined;
 
-export function initLog(): vscode.LogOutputChannel {
-  channel ??= vscode.window.createOutputChannel('GitRay', { log: true });
-  return channel;
+export function initLog(): vscode.Disposable {
+  const opened = vscode.window.createOutputChannel('GitRay', { log: true });
+  channel = opened;
+  return new vscode.Disposable(() => {
+    if (channel === opened) channel = undefined;
+    opened.dispose();
+  });
 }
 
 export const log = {
-  trace(message: string, ...args: unknown[]): void {
-    channel?.trace(message, ...args);
-  },
-  debug(message: string, ...args: unknown[]): void {
-    channel?.debug(message, ...args);
-  },
-  info(message: string, ...args: unknown[]): void {
-    channel?.info(message, ...args);
-  },
-  warn(message: string, ...args: unknown[]): void {
-    channel?.warn(message, ...args);
-  },
-  error(message: string, error?: unknown): void {
-    if (error instanceof Error) channel?.error(error, message);
-    else if (error !== undefined) channel?.error(`${message}: ${String(error)}`);
-    else channel?.error(message);
-  },
-  show(): void {
-    channel?.show(true);
-  }
+  debug: (message: string): void => channel?.debug(message),
+  info: (message: string): void => channel?.info(message),
+  warn: (message: string): void => channel?.warn(message),
+  error: (message: string, error: unknown): void =>
+    channel?.error(`${message}: ${error instanceof Error ? (error.stack ?? error.message) : error}`),
+  show: (): void => channel?.show(true)
 };
-
-/** Time an async operation and log how long it took, for tuning the poll loop. */
-export async function timed<T>(label: string, fn: () => Promise<T>): Promise<T> {
-  const started = Date.now();
-  try {
-    return await fn();
-  } finally {
-    log.debug(`${label} took ${Date.now() - started}ms`);
-  }
-}
