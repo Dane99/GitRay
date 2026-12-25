@@ -427,7 +427,7 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run check && npm run bundle -- --minify",
+    "vscode:prepublish": "npm run bundle -- --minify && npm run check",
     "package": "vsce package",
     "publish": "vsce publish",
     "icon": "node scripts/make-icon.mjs",
